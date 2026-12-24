@@ -1,0 +1,30 @@
+name: Build SAVEMGR.ELF
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build SAVEMGR.ELF with ps2dev/ps2dev
+        run: |
+          docker run --rm \
+            -v "$PWD:/src" \
+            -w /src \
+            ps2dev/ps2dev \
+            sh -c "make clean && make && ls -lh SAVEMGR.ELF"
+
+      - name: Upload SAVEMGR.ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SAVEMGR-ELF
+          path: SAVEMGR.ELF
+          if-no-files-found: error
