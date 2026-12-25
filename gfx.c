@@ -25,10 +25,16 @@
 #define GS_R_CLAMP_1    0x08
 #define GS_R_TEX1_1     0x14
 #define GS_R_XYOFFSET_1 0x18
+#define GS_R_PRMODECONT 0x1A
+#define GS_R_TEXA       0x3B
 #define GS_R_TEXFLUSH   0x3F
 #define GS_R_SCISSOR_1  0x40
 #define GS_R_ALPHA_1    0x42
+#define GS_R_DTHE       0x45
+#define GS_R_COLCLAMP   0x46
 #define GS_R_TEST_1     0x47
+#define GS_R_PABE       0x49
+#define GS_R_FBA_1      0x4A
 #define GS_R_FRAME_1    0x4C
 #define GS_R_ZBUF_1     0x4E
 #define GS_R_BITBLTBUF  0x50
@@ -56,8 +62,8 @@
 #define ATLAS_LOG2_W    7                /* 2^7 = 128 */
 #define ATLAS_LOG2_H    7                /* 2^7 = 128 */
 
-/* DMA packet size: 24576 qwords = 384 KB (< 65535 QWC hardware limit) */
-#define PKT_MAX_QWORDS  24576
+/* DMA packet size: 32768 qwords = 512 KB (< 65535 QWC hardware limit) */
+#define PKT_MAX_QWORDS  32768
 
 /* Fixed-point trig lookup for 16-segment radial glow orbs */
 static const int ORB_COS16[17] = {
@@ -81,7 +87,7 @@ static GsQword pkt_buf[PKT_MAX_QWORDS] __attribute__((aligned(64)));
 static GsQword *qptr;
 static GsQword *pkt_limit;
 
-static GsQword tex_pkt_buf[6 + (ATLAS_W * ATLAS_H * 4) / 16] __attribute__((aligned(64)));
+static GsQword tex_pkt_buf[10 + (ATLAS_W * ATLAS_H * 4) / 16] __attribute__((aligned(64)));
 static u32     atlas_pixels[ATLAS_W * ATLAS_H] __attribute__((aligned(64)));
 
 static int fb_addr[2];
@@ -366,17 +372,29 @@ static void upload_atlas(void)
     p->hi = GS_R_TRXDIR;
     p++;
 
-    /* IMAGE tag */
-    p->lo = gs_giftag((u32)pixel_qwords, 1, 0, 0, GIF_FLG_IMAGE, 0);
+    /* IMAGE tag (EOP=0 so we can flush & wait for FINISH cleanly) */
+    p->lo = gs_giftag((u32)pixel_qwords, 0, 0, 0, GIF_FLG_IMAGE, 0);
     p->hi = 0;
     p++;
 
     memcpy(p, atlas_pixels, sizeof(atlas_pixels));
     p += pixel_qwords;
 
+    /* Flush texture cache & trigger GS FINISH so VRAM upload completes before frame 1 */
+    p->lo = gs_giftag(2, 1, 0, 0, GIF_FLG_PACKED, 1);
+    p->hi = GIF_REG_AD;
+    p++;
+    p->lo = 0;
+    p->hi = GS_R_TEXFLUSH;
+    p++;
+    p->lo = 1;
+    p->hi = GS_R_FINISH;
+    p++;
+
     FlushCache(0);
     dma_channel_send_normal(DMA_CHANNEL_GIF, tex_pkt_buf, (int)(p - tex_pkt_buf), 0, 0);
     dma_wait_fast();
+    draw_wait_finish();
 }
 
 /* ---------------------------------------------------------------------------
@@ -420,11 +438,13 @@ void gfx_begin_frame(GfxColor clear_col)
     qptr      = pkt_buf;
     pkt_limit = pkt_buf + PKT_MAX_QWORDS;
 
-    /* Setup drawing context 0 for the active backbuffer */
-    qptr->lo = gs_giftag(10, 1, 0, 0, GIF_FLG_PACKED, 1);
+    /* Setup full drawing context 0 for the active backbuffer (matching draw_setup_environment) */
+    qptr->lo = gs_giftag(16, 1, 0, 0, GIF_FLG_PACKED, 1);
     qptr->hi = GIF_REG_AD;
     qptr++;
 
+    /* CRITICAL: PRMODECONT=1 ensures GS uses PRIM register (TME/ABE/FST/IIP) instead of PRMODE */
+    emit_ad(1, GS_R_PRMODECONT);
     emit_ad(gs_frame(fb_addr[cur_buf], scr_w, GS_PSM_32), GS_R_FRAME_1);
     /* ZBUF_1: disable Z writes (bit 32 = ZMSK = 1) */
     emit_ad((u64)1 << 32, GS_R_ZBUF_1);
@@ -434,6 +454,12 @@ void gfx_begin_frame(GfxColor clear_col)
     emit_ad(0x30000ULL, GS_R_TEST_1);
     /* ALPHA_1: Cd = (Cs - Cd) * As + Cd */
     emit_ad((0ULL << 0) | (1ULL << 2) | (0ULL << 4) | (1ULL << 6) | (0x80ULL << 32), GS_R_ALPHA_1);
+    /* Clean blending / clamping / dithering / alpha state */
+    emit_ad(0, GS_R_PABE);
+    emit_ad(0, GS_R_DTHE);
+    emit_ad(1, GS_R_COLCLAMP);
+    emit_ad(0, GS_R_FBA_1);
+    emit_ad(0x0000008000000080ULL, GS_R_TEXA);
     /* Texture registers */
     emit_ad(0, GS_R_TEXFLUSH);
     emit_ad(gs_tex0(tex_addr, ATLAS_TBW, GS_PSM_32, ATLAS_LOG2_W, ATLAS_LOG2_H), GS_R_TEX0_1);
@@ -608,8 +634,6 @@ static void emit_glyph_run(int x, int y, int scale, GfxColor col, const char *st
 {
     int len = 0;
     int i, draw_count = 0;
-    GsQword *tag_ptr;
-    u32 prim;
     int cx = x;
 
     if (!str || scale <= 0) return;
@@ -619,22 +643,15 @@ static void emit_glyph_run(int x, int y, int scale, GfxColor col, const char *st
         if (ch > 32 && ch <= 126) draw_count++;
         len++;
     }
-    if (draw_count == 0 || !has_space(3 + draw_count * 2)) return;
+    if (draw_count == 0 || !has_space(3 + draw_count * 4)) return;
 
-    /* Set vertex color via A+D */
-    qptr->lo = gs_giftag(1, 0, 0, 0, GIF_FLG_PACKED, 1);
+    /* Pure PACKED A+D sprite batch — 100% compatible with all GS revisions & PCSX2 */
+    qptr->lo = gs_giftag((u32)(2 + draw_count * 4), 1, 0, 0, GIF_FLG_PACKED, 1);
     qptr->hi = GIF_REG_AD;
     qptr++;
-    emit_ad(gs_rgbaq(col), GS_R_RGBAQ);
 
-    /* Batch all non-space glyphs into one REGLIST sprite packet */
-    prim = (u32)gs_prim(GS_PRIM_SPRITE, 0, 1, 1, 1);
-    tag_ptr = qptr++;
-    tag_ptr->lo = gs_giftag((u32)draw_count, 1, 1, prim, GIF_FLG_REGLIST, 4);
-    tag_ptr->hi = ((u64)GS_R_UV)
-                | ((u64)GS_R_XYZ2 << 4)
-                | ((u64)GS_R_UV << 8)
-                | ((u64)GS_R_XYZ2 << 12);
+    emit_ad(gs_prim(GS_PRIM_SPRITE, 0, 1, 1, 1), GS_R_PRIM);
+    emit_ad(gs_rgbaq(col), GS_R_RGBAQ);
 
     for (i = 0; i < len; i++) {
         u8 ch = (u8)str[i];
@@ -645,12 +662,10 @@ static void emit_glyph_run(int x, int y, int scale, GfxColor col, const char *st
             int w   = 8 * scale;
             int h   = 8 * scale;
 
-            qptr->lo = gs_uv(sx, sy);
-            qptr->hi = gs_xyz2(cx, y);
-            qptr++;
-            qptr->lo = gs_uv(sx + 8, sy + 8);
-            qptr->hi = gs_xyz2(cx + w, y + h);
-            qptr++;
+            emit_ad(gs_uv(sx, sy), GS_R_UV);
+            emit_ad(gs_xyz2(cx, y), GS_R_XYZ2);
+            emit_ad(gs_uv(sx + 8, sy + 8), GS_R_UV);
+            emit_ad(gs_xyz2(cx + w, y + h), GS_R_XYZ2);
         }
         cx += 8 * scale;
     }
