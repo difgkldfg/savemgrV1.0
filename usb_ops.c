@@ -227,7 +227,7 @@ static void apply_mc_meta(int port, const char *mc_path, const char *rel_path, i
     } else if (!is_dir) {
         /* Default safe PS2 save file flags if no _savemgr.meta was present */
         sfi_buf.AttrFile = (u16)(MC_ATTR_READABLE | MC_ATTR_WRITEABLE |
-                                 MC_ATTR_EXECUTABLE | MC_ATTR_FILE | MC_ATTR_EXISTS);
+                                 MC_ATTR_EXECUTABLE | MC_ATTR_FILE | MC_ATTR_CLOSED);
         mcSetFileInfo(port, 0, mc_path, &sfi_buf, MC_SFI_ATTR);
         mc_sync_wait();
     }
