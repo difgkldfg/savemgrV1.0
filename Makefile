@@ -21,7 +21,7 @@ EE_INCS += -I$(PS2SDK)/ee/rpc/memorycard/include \
            -I$(PS2SDK)/ee/rpc/pad/include \
            -I$(PS2SDK)/ee/rpc/filexio/include
 
-EE_CFLAGS += -O2 -Wall
+EE_CFLAGS += -O2 -Wall -DNEWLIB_PORT_AWARE
 
 BIN2C ?= bin2c
 
